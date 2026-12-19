@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# pvr-session - bring up a minimal Wayland session inside a mainline chroot.
+# Runs INSIDE the chroot. Expects the Android-side pvr_bridge_daemon to be
+# running and the Unix socket to be visible.
+#
+# Usage:
+#   pvr-session [--socket /data/local/tmp/pvr-bridge.sock] [--mode demo|weston|sway|cmd] [-- cmd...]
+#
+# Modes:
+#   demo   - run pvr_kms_present (renders PVR triangle via daemon, scans out via KMS)
+#   weston - try to start weston (needs working DRM/KMS + GBM/EGL stack)
+#   sway   - try to start sway
+#   cmd    - run an arbitrary command after env setup
+set -euo pipefail
+
+SOCKET="${PVR_BRIDGE_SOCKET:-/data/local/tmp/pvr-bridge.sock}"
+MODE="demo"
+CARD="${PVR_DRI_CARD:-/dev/dri/card0}"
+HOLD="${PVR_HOLD:-10}"
+CMD=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --socket) SOCKET="$2"; shift 2;;
+    --mode) MODE="$2"; shift 2;;
+    --card) CARD="$2"; shift 2;;
+    --hold) HOLD="$2"; shift 2;;
+    --help|-h) sed -n '2,30p' "$0"; exit 0;;
+    --) shift; CMD=("$@"); break;;
+    *) CMD=("$@"); break;;
+  esac
+done
+
+log() { echo "[pvr-session] $*" >&2; }
+die() { echo "[pvr-session] ERROR: $*" >&2; exit 1; }
+
+# --- basic chroot sanity ---
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/0}"
+mkdir -p "$XDG_RUNTIME_DIR" /run /tmp
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+# --- fake init / OpenRC state (many programs check this) ---
+PVR_INIT="${PVR_INIT_BIN:-$(command -v pvr-init 2>/dev/null || true)}"
+if [[ -n "$PVR_INIT" ]]; then
+  log "initializing OpenRC shim via $PVR_INIT"
+  "$PVR_INIT" openrc default || true
+else
+  # minimal inline shim
+  mkdir -p /run/openrc /run/openrc/default /run/openrc/started /run/openrc/sysinit /run/openrc/boot
+  echo "default" > /run/openrc/softlevel
+  echo "$$" > /run/openrc/init.pid 2>/dev/null || true
+  log "created minimal /run/openrc state (pvr-init not found)"
+fi
+
+# --- common env for Wayland in chroot ---
+export WLR_RENDERER="${WLR_RENDERER:-gles2}"
+export WLR_NO_HARDWARE_CURSORS="${WLR_NO_HARDWARE_CURSORS:-1}"
+export EGL_PLATFORM="${EGL_PLATFORM:-drm}"
+# PVR/GBM hints (only relevant if a shim is installed)
+export GBM_BACKEND="${GBM_BACKEND:-pvr}"
+export LIBGL_DRIVERS_PATH="${LIBGL_DRIVERS_PATH:-/usr/lib/aarch64-linux-gnu/dri:/usr/lib/dri}"
+
+log "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+log "socket=$SOCKET"
+log "mode=$MODE"
+log "card=$CARD"
+
+# --- check socket / daemon ---
+if [[ ! -S "$SOCKET" ]]; then
+  log "WARNING: bridge socket not found at $SOCKET"
+  log "Start it on Android (root): pvr_bridge_daemon $SOCKET &"
+  log "Also ensure the socket path is bind-mounted/visible in this chroot."
+fi
+
+# --- optional services (best-effort) ---
+start_if_present() {
+  local name="$1" cmd="$2"
+  if command -v "$name" >/dev/null 2>&1; then
+    log "starting $name: $cmd"
+    sh -c "$cmd" >/tmp/pvr-$name.log 2>&1 & echo $! > "/run/pvr-init/svcs/$name.pid" 2>/dev/null || true
+  fi
+}
+
+mkdir -p /run/pvr-init/svcs
+
+# dbus (needed by many Wayland compositors / Mutter / portals)
+if command -v dbus-daemon >/dev/null 2>&1; then
+  mkdir -p /run/dbus
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  fi
+  if [[ ! -S "$XDG_RUNTIME_DIR/bus" ]]; then
+    log "starting session dbus-daemon"
+    dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile >/tmp/pvr-dbus.log 2>&1 &
+    echo $! > /run/pvr-init/svcs/dbus-session.pid 2>/dev/null || true
+    sleep 0.3
+  fi
+fi
+
+# seatd (if present; useful when logind is not running in chroot)
+if command -v seatd >/dev/null 2>&1 && [[ -z "${SEATD_SOCK:-}" ]]; then
+  export SEATD_SOCK="$XDG_RUNTIME_DIR/seatd.sock"
+  if [[ ! -S "$SEATD_SOCK" ]]; then
+    log "starting seatd"
+    seatd -g video >/tmp/pvr-seatd.log 2>&1 &
+    echo $! > /run/pvr-init/svcs/seatd.pid 2>/dev/null || true
+    sleep 0.2
+  fi
+fi
+
+# --- mode dispatch ---
+case "$MODE" in
+  demo)
+    KMS_PRESENT="${PVR_KMS_PRESENT:-$(command -v pvr_kms_present 2>/dev/null || echo /usr/local/bin/pvr_kms_present)}"
+    if [[ ! -x "$KMS_PRESENT" ]]; then
+      # also look next to this script
+      SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+      [[ -x "$SELF_DIR/../bridge/pvr_kms_present" ]] && KMS_PRESENT="$SELF_DIR/../bridge/pvr_kms_present"
+    fi
+    [[ -x "$KMS_PRESENT" ]] || die "pvr_kms_present not found. Build it (bridge/)."
+    log "running KMS demo presenter (hold=${HOLD}s)"
+    exec "$KMS_PRESENT" -s "$SOCKET" --card "$CARD" --hold "$HOLD"
+    ;;
+  weston)
+    log "starting weston (DRM backend). This needs a working EGL/GBM stack."
+    log "If using proprietary PVR, you need a GBM/EGL shim; stock Android blobs won't provide GBM."
+    export XDG_SESSION_TYPE=wayland
+    exec weston --backend=drm-backend.so --drm-device="$CARD" "${CMD[@]:-}"
+    ;;
+  sway)
+    log "starting sway. This needs wlroots DRM+GLES/GBM working in the chroot."
+    export XDG_SESSION_TYPE=wayland
+    export WLR_BACKENDS=drm
+    exec sway "${CMD[@]:-}"
+    ;;
+  cmd)
+    [[ ${#CMD[@]} -gt 0 ]] || die "--mode cmd requires a command after --"
+    log "running: ${CMD[*]}"
+    exec "${CMD[@]}"
+    ;;
+  *)
+    die "unknown mode: $MODE"
+    ;;
+esac
